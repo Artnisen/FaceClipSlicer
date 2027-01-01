@@ -79,6 +79,11 @@ class AnalysisConfig:
     max_analysis_width: int = 640
     blur_threshold: float = 35.0
     occlusion_deviation_threshold: float = 0.35
+    aspect_ratio: str = "original"   # "original", "9:16", "1:1", "16:9", "4:5"
+    scene_cut_align: bool = True
+    scene_cut_threshold: float = 0.42
+    min_face_area: float = 0.008
+    parallel_chunks: int = 3
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -103,6 +108,8 @@ class FrameSample:
     obstruction_reasons: list[str] = field(default_factory=list)
     bbox: tuple[float, float, float, float] | None = None
     frame_score: float = 0.0
+    scene_cut_before: bool = False
+    thumb_jpeg: bytes | None = None
 
 
 @dataclass
@@ -122,6 +129,9 @@ class ClipInfo:
     output_path: str = ""
     thumb_path: str = ""
     favorite: bool = False
+    avg_face_cx: float = 0.5
+    avg_face_cy: float = 0.45
+    _thumb_jpeg: bytes | None = field(default=None, repr=False, compare=False)
 
     @property
     def duration(self) -> float:
@@ -148,6 +158,8 @@ class ClipInfo:
             "output_path": self.output_path,
             "thumb_path": self.thumb_path,
             "favorite": bool(self.favorite),
+            "avg_face_cx": round(self.avg_face_cx, 4),
+            "avg_face_cy": round(self.avg_face_cy, 4),
         }
 
     @classmethod
@@ -175,6 +187,8 @@ class ClipInfo:
             output_path=out_path,
             thumb_path=thumb_path,
             favorite=bool(data.get("favorite", False)),
+            avg_face_cx=float(data.get("avg_face_cx", 0.5)),
+            avg_face_cy=float(data.get("avg_face_cy", 0.45)),
         )
 
 

@@ -1,4 +1,4 @@
-"""Main desktop UI for FaceClip Slicer (PySide6)."""
+"""Main studio desktop UI for FaceClip Slicer (PySide6)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QKeySequence, QPi
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -33,14 +35,14 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QSplitter,
-    QTabWidget,
+    QStackedWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from core.analyzer import VideoAnalyzer
+from core.analyzer import VideoAnalyzer, prewarm_mediapipe
 from core.models import (
     CLEAR_CATEGORIES,
     OBSTRUCTED_CATEGORIES,
@@ -51,12 +53,14 @@ from core.models import (
     load_manifest,
     save_manifest,
 )
+from core.settings import AppSettings, load_settings, save_settings
 from core.splicer import VideoSplicer
 from ui.postprocess_tab import PostProcessTab
+from ui.scaler_tab import NvidiaScalerTab
+from ui.settings_dialog import AdvancedSettingsDialog
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".wmv"}
 
-# Special sidebar filter keys
 FILTER_ALL_CLEAR = "__all_clear__"
 FILTER_FAVORITES = "__favorites__"
 FILTER_ALL = "__all__"
@@ -72,13 +76,13 @@ def _score_color(score: float) -> str:
 
 class PipelineWorker(QThread):
     progress = Signal(float, str)
-    finished_ok = Signal(list, str)  # (clips, output_dir)
+    video_done = Signal(list, str, str)  # (clips, output_dir, source_video)
+    finished_ok = Signal(list, str)      # (last_clips, last_output_dir)
     failed = Signal(str)
 
-    def __init__(self, video_path: str, output_dir: str, config: AnalysisConfig) -> None:
+    def __init__(self, jobs: list[tuple[str, str]], config: AnalysisConfig) -> None:
         super().__init__()
-        self.video_path = video_path
-        self.output_dir = output_dir
+        self.jobs = list(jobs)
         self.config = config
         self.cancel_event = threading.Event()
 
@@ -87,33 +91,52 @@ class PipelineWorker(QThread):
 
     def run(self) -> None:
         try:
-            analyzer = VideoAnalyzer(self.config)
-            clips, _, _ = analyzer.analyze(
-                self.video_path,
-                progress_cb=lambda pct, msg: self.progress.emit(pct, msg),
-                cancel_event=self.cancel_event,
-            )
-            if self.cancel_event.is_set():
-                self.failed.emit("Cancelled by user.")
-                return
-            splicer = VideoSplicer(self.config)
-            exported = splicer.splice_all(
-                self.video_path,
-                self.output_dir,
-                clips,
-                progress_cb=lambda pct, msg: self.progress.emit(pct, msg),
-                cancel_event=self.cancel_event,
-            )
-            if self.cancel_event.is_set():
-                self.failed.emit("Cancelled by user.")
-                return
-            self.finished_ok.emit(exported, self.output_dir)
+            total = len(self.jobs)
+            last_clips: list[ClipInfo] = []
+            last_out = ""
+            for idx, (video_path, output_dir) in enumerate(self.jobs, start=1):
+                if self.cancel_event.is_set():
+                    self.failed.emit("Cancelled by user.")
+                    return
+
+                prefix = f"[{idx}/{total}] " if total > 1 else ""
+                analyzer = VideoAnalyzer(self.config)
+                clips, _, _ = analyzer.analyze(
+                    video_path,
+                    progress_cb=lambda pct, msg, p=prefix, i=idx: self.progress.emit(
+                        ((i - 1) * 100.0 + pct) / float(total), f"{p}{msg}"
+                    ),
+                    cancel_event=self.cancel_event,
+                )
+                if self.cancel_event.is_set():
+                    self.failed.emit("Cancelled by user.")
+                    return
+
+                splicer = VideoSplicer(self.config)
+                exported = splicer.splice_all(
+                    video_path,
+                    output_dir,
+                    clips,
+                    progress_cb=lambda pct, msg, p=prefix, i=idx: self.progress.emit(
+                        ((i - 1) * 100.0 + pct) / float(total), f"{p}{msg}"
+                    ),
+                    cancel_event=self.cancel_event,
+                )
+                if self.cancel_event.is_set():
+                    self.failed.emit("Cancelled by user.")
+                    return
+
+                last_clips = exported
+                last_out = output_dir
+                self.video_done.emit(exported, output_dir, video_path)
+
+            self.finished_ok.emit(last_clips, last_out)
         except Exception as exc:
             self.failed.emit(str(exc))
 
 
 class ClipCardWidget(QWidget):
-    """Compact ranked clip card rendered inside the center QListWidget."""
+    """Refined ranked clip card rendered inside the center QListWidget."""
 
     def __init__(self, clip: ClipInfo, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -122,25 +145,23 @@ class ClipCardWidget(QWidget):
         layout.setContentsMargins(8, 7, 10, 7)
         layout.setSpacing(10)
 
-        # Thumbnail
         thumb = QLabel()
-        thumb.setFixedSize(96, 60)
+        thumb.setFixedSize(108, 64)
         thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        thumb.setStyleSheet("background-color: #10131c; border-radius: 5px;")
+        thumb.setStyleSheet("background-color: #0b0e14; border-radius: 6px;")
         if clip.thumb_path and os.path.isfile(clip.thumb_path):
             pm = QPixmap(clip.thumb_path)
             if not pm.isNull():
                 thumb.setPixmap(
                     pm.scaled(
-                        96,
-                        60,
+                        108,
+                        64,
                         Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                         Qt.TransformationMode.SmoothTransformation,
                     )
                 )
         layout.addWidget(thumb)
 
-        # Metadata column
         info = QVBoxLayout()
         info.setContentsMargins(0, 0, 0, 0)
         info.setSpacing(3)
@@ -150,14 +171,14 @@ class ClipCardWidget(QWidget):
 
         star = "★ " if clip.favorite else ""
         rank_lbl = QLabel(f"{star}#{clip.rank}  {format_timestamp(clip.start_sec)} – {format_timestamp(clip.end_sec)}")
-        rank_lbl.setStyleSheet("font-weight: 700; font-size: 13px; color: #f2f5fc;")
+        rank_lbl.setStyleSheet("font-weight: 700; font-size: 13px; color: #f6f8ff;")
         top_row.addWidget(rank_lbl)
         top_row.addStretch()
 
         score_pill = QLabel(f"{int(round(clip.score))}")
         sc = _score_color(clip.score)
         score_pill.setStyleSheet(
-            f"background-color: #12151f; color: {sc}; border: 1px solid {sc}; "
+            f"background-color: #0f131d; color: {sc}; border: 1px solid {sc}; "
             f"border-radius: 9px; padding: 1px 7px; font-weight: 700; font-size: 11px;"
         )
         top_row.addWidget(score_pill)
@@ -167,26 +188,29 @@ class ClipCardWidget(QWidget):
             f"{clip.category.short_name}  •  Yaw {clip.avg_yaw:.0f}°  •  "
             f"Face {int(round(clip.face_coverage * 100))}%"
         )
-        sub_lbl.setStyleSheet("color: #939db8; font-size: 11.5px;")
+        sub_lbl.setStyleSheet("color: #8f9ab8; font-size: 11.5px;")
         info.addWidget(sub_lbl)
 
+        tags_row = QHBoxLayout()
+        tags_row.setSpacing(4)
         if clip.obstruction_reasons:
-            tags_row = QHBoxLayout()
-            tags_row.setSpacing(4)
             for reason in clip.obstruction_reasons[:3]:
-                color = "#f87171" if reason in ("Hand", "Occlusion", "Edge") else "#fbbf24"
+                color = "#fb7185" if reason in ("Hand", "Occlusion", "Edge") else "#fbbf24"
                 tag = QLabel(reason)
                 tag.setStyleSheet(
-                    f"background-color: #241920; color: {color}; border-radius: 4px; "
-                    f"padding: 1px 5px; font-size: 10px; font-weight: 600;"
+                    f"background-color: #29161e; color: {color}; border-radius: 4px; "
+                    f"padding: 1px 6px; font-size: 10px; font-weight: 700;"
                 )
                 tags_row.addWidget(tag)
-            tags_row.addStretch()
-            info.addLayout(tags_row)
         else:
-            clean_lbl = QLabel("Clear view")
-            clean_lbl.setStyleSheet("color: #34d399; font-size: 10.5px; font-weight: 600;")
-            info.addWidget(clean_lbl)
+            clean = QLabel("Clear view")
+            clean.setStyleSheet(
+                "background-color: #102822; color: #34d399; border-radius: 4px; "
+                "padding: 1px 6px; font-size: 10px; font-weight: 700;"
+            )
+            tags_row.addWidget(clean)
+        tags_row.addStretch()
+        info.addLayout(tags_row)
 
         layout.addLayout(info, 1)
 
@@ -194,21 +218,24 @@ class ClipCardWidget(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("FaceClip Slicer — Smart Face-Ranked Video Splitter")
-        self.resize(1380, 860)
+        self.setWindowTitle("FaceClip Slicer Studio")
+        self.resize(1460, 900)
         self.setAcceptDrops(True)
 
+        self.settings: AppSettings = load_settings()
         self.clips: list[ClipInfo] = []
         self.current_filter: str = FILTER_ALL_CLEAR
         self.current_sort: str = "score"
         self.current_clip: ClipInfo | None = None
-        self.output_dir: str = ""
+        self.output_dir: str = self.settings.last_output_dir
         self.source_video: str = ""
+        self.batch_queue: list[str] = []
         self.worker: PipelineWorker | None = None
         self._run_start_time: float = 0.0
         self._tree_items: dict[str, QTreeWidgetItem] = {}
+        self._nav_buttons: list[QPushButton] = []
 
-        # Video player
+        # Primary slicer preview player
         self.player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
         self.audio_output.setVolume(0.8)
@@ -219,23 +246,34 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.timeout.connect(self._update_elapsed)
 
         self._build_ui()
+        self._apply_settings_to_ui()
         self._wire_player()
         self._wire_shortcuts()
         self._refresh_sidebar_counts()
+        self._update_queue_bar()
+
+        # Warm up heavy ML imports silently after first paint so launch feels instant
+        QTimer.singleShot(300, self._start_background_prewarm)
+
+    def _start_background_prewarm(self) -> None:
+        threading.Thread(target=prewarm_mediapipe, daemon=True).start()
 
     # ------------------------------------------------------------------ UI Setup
     def _build_ui(self) -> None:
         root = QWidget(objectName="rootWidget")
         self.setCentralWidget(root)
-        root_layout = QVBoxLayout(root)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        self.tabs = QTabWidget()
+        # Left navigation rail
+        outer.addWidget(self._build_nav_rail())
 
-        # Tab 1: Clip Slicer
-        slicer_tab = QWidget()
-        slicer_layout = QVBoxLayout(slicer_tab)
+        # Right workspace stack
+        self.nav_stack = QStackedWidget()
+
+        slicer_page = QWidget()
+        slicer_layout = QVBoxLayout(slicer_page)
         slicer_layout.setContentsMargins(0, 0, 0, 0)
         slicer_layout.setSpacing(0)
         slicer_layout.addWidget(self._build_top_bar())
@@ -245,24 +283,87 @@ class MainWindow(QMainWindow):
         body_layout.setContentsMargins(12, 10, 12, 12)
         body_layout.setSpacing(8)
 
+        # Compact batch queue bar (shown when 1+ videos queued)
+        self.queue_bar = QFrame(objectName="queueBar")
+        qb_layout = QHBoxLayout(self.queue_bar)
+        qb_layout.setContentsMargins(12, 6, 12, 6)
+        qb_layout.setSpacing(8)
+        self.queue_lbl = QLabel("Batch Queue: 0 videos")
+        self.queue_lbl.setStyleSheet("color: #c7d2fe; font-weight: 600;")
+        qb_layout.addWidget(self.queue_lbl, 1)
+        btn_clear_q = QPushButton("Clear Queue")
+        btn_clear_q.clicked.connect(self._clear_queue)
+        qb_layout.addWidget(btn_clear_q)
+        self.queue_bar.setVisible(False)
+        body_layout.addWidget(self.queue_bar)
+
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self._build_sidebar())
         splitter.addWidget(self._build_clip_list_pane())
         splitter.addWidget(self._build_preview_pane())
-        splitter.setSizes([255, 430, 670])
+        splitter.setSizes([245, 430, 620])
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 2)
         body_layout.addWidget(splitter, 1)
         slicer_layout.addWidget(body, 1)
 
-        self.tabs.addTab(slicer_tab, "1. Clip Slicer")
+        self.nav_stack.addWidget(slicer_page)
 
-        # Tab 2: Post-Processing (Multi-Face Blur)
-        self.postprocess_tab = PostProcessTab()
-        self.tabs.addTab(self.postprocess_tab, "2. Post-Processing (Face Blur)")
+        self.postprocess_tab = PostProcessTab(settings=self.settings)
+        self.nav_stack.addWidget(self.postprocess_tab)
 
-        root_layout.addWidget(self.tabs, 1)
+        self.scaler_tab = NvidiaScalerTab()
+        self.nav_stack.addWidget(self.scaler_tab)
+
+        outer.addWidget(self.nav_stack, 1)
+        self._switch_page(0)
+
+    def _build_nav_rail(self) -> QFrame:
+        rail = QFrame(objectName="navRail")
+        rail.setFixedWidth(188)
+        layout = QVBoxLayout(rail)
+        layout.setContentsMargins(10, 16, 10, 14)
+        layout.setSpacing(6)
+
+        brand = QLabel("FaceClip Slicer", objectName="brandTitle")
+        brand.setContentsMargins(8, 0, 0, 0)
+        layout.addWidget(brand)
+
+        sub = QLabel("STUDIO EDITION", objectName="brandSub")
+        sub.setContentsMargins(8, 0, 0, 14)
+        layout.addWidget(sub)
+
+        nav_defs = (
+            ("🎬  Clip Slicer", 0),
+            ("🎭  Face Blur", 1),
+            ("⚡  NVIDIA Scaler", 2),
+        )
+        for text, idx in nav_defs:
+            btn = QPushButton(text, objectName="navBtn")
+            btn.setProperty("active", False)
+            btn.clicked.connect(lambda _checked=False, i=idx: self._switch_page(i))
+            layout.addWidget(btn)
+            self._nav_buttons.append(btn)
+
+        layout.addStretch()
+
+        self.adv_nav_btn = QPushButton("⚙  Thresholds", objectName="navBtn")
+        self.adv_nav_btn.setProperty("active", False)
+        self.adv_nav_btn.clicked.connect(self._open_advanced_settings)
+        layout.addWidget(self.adv_nav_btn)
+
+        ver_lbl = QLabel("MIT • v1.1 Dev", objectName="mutedLabel")
+        ver_lbl.setContentsMargins(10, 4, 0, 0)
+        layout.addWidget(ver_lbl)
+        return rail
+
+    def _switch_page(self, index: int) -> None:
+        self.nav_stack.setCurrentIndex(index)
+        for i, btn in enumerate(self._nav_buttons):
+            btn.setProperty("active", i == index)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
 
     def _build_top_bar(self) -> QFrame:
         bar = QFrame(objectName="topBar")
@@ -270,21 +371,24 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(14, 10, 14, 10)
         outer.setSpacing(8)
 
-        # Row 1: Title + Video + Output + Open Project
         row1 = QHBoxLayout()
         row1.setSpacing(8)
 
-        title = QLabel("FaceClip Slicer", objectName="appTitle")
-        row1.addWidget(title)
-        row1.addSpacing(10)
-
         row1.addWidget(QLabel("Video:"))
         self.video_edit = QLineEdit()
-        self.video_edit.setPlaceholderText("Drop a video file here or click Browse...")
+        self.video_edit.setPlaceholderText("Drop video(s) here or Browse...")
         row1.addWidget(self.video_edit, 2)
         btn_vid = QPushButton("Browse")
         btn_vid.clicked.connect(self._browse_video)
         row1.addWidget(btn_vid)
+
+        btn_q_files = QPushButton("+ Queue Files")
+        btn_q_files.clicked.connect(self._queue_videos)
+        row1.addWidget(btn_q_files)
+
+        btn_q_dir = QPushButton("+ Folder")
+        btn_q_dir.clicked.connect(self._queue_folder)
+        row1.addWidget(btn_q_dir)
 
         row1.addWidget(QLabel("Output:"))
         self.out_edit = QLineEdit()
@@ -299,9 +403,8 @@ class MainWindow(QMainWindow):
         row1.addWidget(btn_open_proj)
         outer.addLayout(row1)
 
-        # Row 2: Controls + Action + Progress
         row2 = QHBoxLayout()
-        row2.setSpacing(10)
+        row2.setSpacing(9)
 
         row2.addWidget(QLabel("Clip Sec:"))
         self.dur_spin = QDoubleSpinBox()
@@ -310,7 +413,7 @@ class MainWindow(QMainWindow):
         self.dur_spin.setSingleStep(0.5)
         self.dur_spin.setValue(5.0)
         self.dur_spin.setSuffix(" s")
-        self.dur_spin.setFixedWidth(94)
+        self.dur_spin.setFixedWidth(92)
         row2.addWidget(self.dur_spin)
 
         row2.addWidget(QLabel("Sample:"))
@@ -320,7 +423,7 @@ class MainWindow(QMainWindow):
         self.fps_spin.setSingleStep(1.0)
         self.fps_spin.setValue(4.0)
         self.fps_spin.setSuffix(" fps")
-        self.fps_spin.setFixedWidth(98)
+        self.fps_spin.setFixedWidth(96)
         row2.addWidget(self.fps_spin)
 
         row2.addWidget(QLabel("Min Face:"))
@@ -329,15 +432,30 @@ class MainWindow(QMainWindow):
         self.cov_spin.setSingleStep(5)
         self.cov_spin.setValue(50)
         self.cov_spin.setSuffix(" %")
-        self.cov_spin.setFixedWidth(82)
+        self.cov_spin.setFixedWidth(80)
         row2.addWidget(self.cov_spin)
+
+        row2.addWidget(QLabel("Crop:"))
+        self.aspect_combo = QComboBox()
+        self.aspect_combo.addItem("Original", "original")
+        self.aspect_combo.addItem("9:16 (Face)", "9:16")
+        self.aspect_combo.addItem("1:1 (Face)", "1:1")
+        self.aspect_combo.addItem("16:9 (Face)", "16:9")
+        self.aspect_combo.addItem("4:5 (Face)", "4:5")
+        self.aspect_combo.setFixedWidth(104)
+        row2.addWidget(self.aspect_combo)
 
         row2.addWidget(QLabel("Cut:"))
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Turbo Copy (Instant)", "turbo_copy")
-        self.mode_combo.addItem("NVENC Exact (Frame-accurate)", "nvenc_exact")
-        self.mode_combo.setFixedWidth(185)
+        self.mode_combo.addItem("Turbo Copy", "turbo_copy")
+        self.mode_combo.addItem("NVENC Exact", "nvenc_exact")
+        self.mode_combo.setFixedWidth(114)
         row2.addWidget(self.mode_combo)
+
+        self.scene_cut_chk = QCheckBox("Scene Align")
+        self.scene_cut_chk.setChecked(True)
+        self.scene_cut_chk.setToolTip("Avoid slicing clips across hard shot cuts")
+        row2.addWidget(self.scene_cut_chk)
 
         self.run_btn = QPushButton("Analyze && Splice", objectName="primaryBtn")
         self.run_btn.clicked.connect(self._start_pipeline)
@@ -351,10 +469,10 @@ class MainWindow(QMainWindow):
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setFixedWidth(170)
+        self.progress_bar.setFixedWidth(150)
         row2.addWidget(self.progress_bar)
 
-        self.status_label = QLabel("Ready — drop a video to begin.", objectName="mutedLabel")
+        self.status_label = QLabel("Ready — drop video(s) to begin.", objectName="mutedLabel")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         row2.addWidget(self.status_label, 1)
 
@@ -367,8 +485,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(6)
 
-        header = QLabel("CATEGORIES", objectName="sectionTitle")
-        layout.addWidget(header)
+        layout.addWidget(QLabel("CATEGORIES", objectName="sectionTitle"))
 
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
@@ -391,7 +508,7 @@ class MainWindow(QMainWindow):
 
         obs_root = QTreeWidgetItem(self.tree, ["Obstructed Views"])
         obs_root.setFlags(Qt.ItemFlag.ItemIsEnabled)
-        obs_root.setForeground(0, QColor("#e07a8a"))
+        obs_root.setForeground(0, QColor("#fb7185"))
         for cat in OBSTRUCTED_CATEGORIES:
             add_item(obs_root, cat.value, cat.display_name)
         obs_root.setExpanded(True)
@@ -406,10 +523,14 @@ class MainWindow(QMainWindow):
         self.tree.setCurrentItem(self._tree_items[FILTER_ALL_CLEAR])
         layout.addWidget(self.tree, 1)
 
+        btn_exp_fav = QPushButton("★ Export All Favorites...")
+        btn_exp_fav.setObjectName("accentTealBtn")
+        btn_exp_fav.clicked.connect(self._export_all_favorites)
+        layout.addWidget(btn_exp_fav)
+
         btn_open_cat = QPushButton("Open Category Folder")
         btn_open_cat.clicked.connect(self._open_category_folder)
         layout.addWidget(btn_open_cat)
-
         return card
 
     def _build_clip_list_pane(self) -> QFrame:
@@ -435,8 +556,20 @@ class MainWindow(QMainWindow):
 
         self.clip_list = QListWidget()
         self.clip_list.setSpacing(3)
+        self.clip_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.clip_list.currentItemChanged.connect(self._on_clip_selected)
         layout.addWidget(self.clip_list, 1)
+
+        # Bulk actions bar for multi-selected clips
+        bulk_row = QHBoxLayout()
+        bulk_row.setSpacing(6)
+        btn_bulk_fav = QPushButton("★ Fav Selected")
+        btn_bulk_fav.clicked.connect(self._bulk_toggle_favorite)
+        bulk_row.addWidget(btn_bulk_fav)
+        btn_bulk_del = QPushButton("Delete Selected", objectName="dangerBtn")
+        btn_bulk_del.clicked.connect(self._bulk_delete_selected)
+        bulk_row.addWidget(btn_bulk_del)
+        layout.addLayout(bulk_row)
 
         return card
 
@@ -448,13 +581,44 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(QLabel("PREVIEW PLAYER", objectName="sectionTitle"))
 
+        self.preview_stack = QStackedWidget()
+
+        # Page 0: Welcoming drop-zone empty state
+        drop_card = QFrame(objectName="dropZone")
+        dz_layout = QVBoxLayout(drop_card)
+        dz_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dz_layout.setSpacing(10)
+        dz_icon = QLabel("🎬")
+        dz_icon.setStyleSheet("font-size: 44px; background: transparent;")
+        dz_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dz_layout.addWidget(dz_icon)
+        dz_title = QLabel("Drop a video here to get started")
+        dz_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #eef2ff; background: transparent;")
+        dz_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dz_layout.addWidget(dz_title)
+        dz_sub = QLabel(
+            "Supports MP4, MKV, MOV, AVI, WEBM\n"
+            "Smart multi-core face ranking  •  Scene-cut aware  •  Face-centered crop",
+            objectName="mutedLabel",
+        )
+        dz_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dz_sub.setStyleSheet("background: transparent; color: #8892b0;")
+        dz_layout.addWidget(dz_sub)
+        self.preview_stack.addWidget(drop_card)
+
+        # Page 1: Active video player
+        player_wrap = QWidget()
+        pw_layout = QVBoxLayout(player_wrap)
+        pw_layout.setContentsMargins(0, 0, 0, 0)
         self.video_widget = QVideoWidget()
-        self.video_widget.setStyleSheet("background-color: #090b10; border-radius: 8px;")
+        self.video_widget.setStyleSheet("background-color: #090b10; border-radius: 10px;")
         self.video_widget.setMinimumHeight(340)
         self.player.setVideoOutput(self.video_widget)
-        layout.addWidget(self.video_widget, 1)
+        pw_layout.addWidget(self.video_widget, 1)
+        self.preview_stack.addWidget(player_wrap)
 
-        # Playback controls
+        layout.addWidget(self.preview_stack, 1)
+
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(8)
         self.play_btn = QPushButton("Play")
@@ -477,16 +641,13 @@ class MainWindow(QMainWindow):
         ctrl_row.addWidget(self.mute_btn)
         layout.addLayout(ctrl_row)
 
-        # Clip stats card
         stats = QFrame(objectName="statsCard")
         stats_layout = QVBoxLayout(stats)
         stats_layout.setContentsMargins(12, 10, 12, 10)
         stats_layout.setSpacing(4)
-
         self.stats_title = QLabel("No clip selected")
         self.stats_title.setStyleSheet("font-weight: 700; font-size: 14px; color: #f4f6fc;")
         stats_layout.addWidget(self.stats_title)
-
         self.stats_detail = QLabel(
             "Analyze a video or open an existing project folder to preview ranked clips.",
             objectName="mutedLabel",
@@ -495,15 +656,14 @@ class MainWindow(QMainWindow):
         stats_layout.addWidget(self.stats_detail)
         layout.addWidget(stats)
 
-        # QoL action row
         act_row = QHBoxLayout()
-        act_row.setSpacing(8)
+        act_row.setSpacing(6)
 
-        self.fav_btn = QPushButton("★ Favorite (F)")
+        self.fav_btn = QPushButton("☆ Favorite (F)")
         self.fav_btn.clicked.connect(self._toggle_favorite)
         act_row.addWidget(self.fav_btn)
 
-        self.explorer_btn = QPushButton("Show in Explorer")
+        self.explorer_btn = QPushButton("Explorer")
         self.explorer_btn.clicked.connect(self._show_in_explorer)
         act_row.addWidget(self.explorer_btn)
 
@@ -519,13 +679,68 @@ class MainWindow(QMainWindow):
         self.blur_btn.clicked.connect(self._send_to_face_blur)
         act_row.addWidget(self.blur_btn)
 
-        self.del_btn = QPushButton("Delete (Del)", objectName="dangerBtn")
+        self.scale_send_btn = QPushButton("Scale →", objectName="accentTealBtn")
+        self.scale_send_btn.clicked.connect(self._send_to_scaler)
+        act_row.addWidget(self.scale_send_btn)
+
+        self.del_btn = QPushButton("Delete", objectName="dangerBtn")
         self.del_btn.clicked.connect(self._delete_current_clip)
         act_row.addWidget(self.del_btn)
 
         layout.addLayout(act_row)
         self._set_clip_actions_enabled(False)
         return card
+
+    # ------------------------------------------------------- Settings & Wiring
+    def _apply_settings_to_ui(self) -> None:
+        s = self.settings
+        self.dur_spin.setValue(s.clip_duration)
+        self.fps_spin.setValue(s.sample_fps)
+        self.cov_spin.setValue(s.min_face_coverage)
+        self.scene_cut_chk.setChecked(s.scene_cut_align)
+        ai = self.aspect_combo.findData(s.aspect_ratio)
+        if ai >= 0:
+            self.aspect_combo.setCurrentIndex(ai)
+        mi = self.mode_combo.findData(s.export_mode)
+        if mi >= 0:
+            self.mode_combo.setCurrentIndex(mi)
+
+    def _collect_settings(self) -> AppSettings:
+        s = self.settings
+        s.clip_duration = float(self.dur_spin.value())
+        s.sample_fps = float(self.fps_spin.value())
+        s.min_face_coverage = int(self.cov_spin.value())
+        s.aspect_ratio = str(self.aspect_combo.currentData())
+        s.export_mode = str(self.mode_combo.currentData())
+        s.scene_cut_align = bool(self.scene_cut_chk.isChecked())
+        s.last_output_dir = self.out_edit.text().strip() or s.last_output_dir
+        self.postprocess_tab.save_to_settings(s)
+        return s
+
+    def _build_analysis_config(self) -> AnalysisConfig:
+        s = self._collect_settings()
+        return AnalysisConfig(
+            clip_duration=s.clip_duration,
+            sample_fps=s.sample_fps,
+            min_face_coverage=s.min_face_coverage / 100.0,
+            front_yaw_max=s.front_yaw_max,
+            front_pitch_max=s.front_pitch_max,
+            slight_yaw_max=s.slight_yaw_max,
+            blur_threshold=s.blur_threshold,
+            occlusion_deviation_threshold=s.occlusion_deviation_threshold,
+            min_face_area=s.min_face_area,
+            parallel_chunks=s.parallel_chunks,
+            export_mode=s.export_mode,
+            aspect_ratio=s.aspect_ratio,
+            scene_cut_align=s.scene_cut_align,
+            workers=max(2, min(6, (os.cpu_count() or 4) // 2)),
+        )
+
+    def _open_advanced_settings(self) -> None:
+        dlg = AdvancedSettingsDialog(self.settings, parent=self)
+        if dlg.exec():
+            save_settings(self._collect_settings())
+            self.status_label.setText("Saved advanced thresholds.")
 
     def _wire_player(self) -> None:
         self.player.positionChanged.connect(self._on_position_changed)
@@ -538,18 +753,21 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self, activated=self._on_del_shortcut)
 
     def _on_space_shortcut(self) -> None:
-        if self.tabs.currentIndex() == 0:
+        idx = self.nav_stack.currentIndex()
+        if idx == 0:
             self._toggle_play()
-        else:
+        elif idx == 1:
             self.postprocess_tab.toggle_play_if_preview()
+        elif idx == 2:
+            self.scaler_tab.toggle_play_if_preview()
 
     def _on_fav_shortcut(self) -> None:
-        if self.tabs.currentIndex() == 0:
+        if self.nav_stack.currentIndex() == 0:
             self._toggle_favorite()
 
     def _on_del_shortcut(self) -> None:
-        if self.tabs.currentIndex() == 0:
-            self._delete_current_clip()
+        if self.nav_stack.currentIndex() == 0:
+            self._bulk_delete_selected()
 
     # ------------------------------------------------------------- Drag & Drop
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -561,36 +779,97 @@ class MainWindow(QMainWindow):
         event.ignore()
 
     def dropEvent(self, event: QDropEvent) -> None:
-        for url in event.mimeData().urls():
-            p = Path(url.toLocalFile())
-            if p.suffix.lower() in VIDEO_EXTENSIONS and p.is_file():
-                if self.tabs.currentWidget() is self.postprocess_tab:
-                    self.postprocess_tab.load_clip(str(p))
-                else:
-                    self._set_source_video(str(p))
-                break
+        paths = [
+            str(Path(url.toLocalFile()))
+            for url in event.mimeData().urls()
+            if Path(url.toLocalFile()).suffix.lower() in VIDEO_EXTENSIONS
+            and Path(url.toLocalFile()).is_file()
+        ]
+        if not paths:
+            return
+        idx = self.nav_stack.currentIndex()
+        if idx == 1:
+            self.postprocess_tab.load_clip(paths[0])
+        elif idx == 2:
+            self.scaler_tab.load_video(paths[0])
+        else:
+            if len(paths) == 1:
+                self._set_source_video(paths[0])
+            else:
+                self._add_to_queue(paths)
+
+    # ------------------------------------------------------------- Batch Queue
+    def _add_to_queue(self, paths: list[str]) -> None:
+        added = 0
+        for p in paths:
+            if p not in self.batch_queue:
+                self.batch_queue.append(p)
+                added += 1
+        if added > 0 and not self.video_edit.text().strip():
+            self._set_source_video(self.batch_queue[0])
+        self._update_queue_bar()
+        self.status_label.setText(f"Queued {added} video(s) ({len(self.batch_queue)} total).")
+
+    def _queue_videos(self) -> None:
+        exts = " ".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
+        start_dir = self.settings.last_video_dir or ""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Queue Multiple Videos", start_dir, f"Video Files ({exts});;All Files (*.*)"
+        )
+        if paths:
+            self.settings.last_video_dir = str(Path(paths[0]).parent)
+            self._add_to_queue(paths)
+
+    def _queue_folder(self) -> None:
+        start_dir = self.settings.last_video_dir or ""
+        folder = QFileDialog.getExistingDirectory(self, "Queue All Videos in Folder", start_dir)
+        if not folder:
+            return
+        self.settings.last_video_dir = folder
+        found = sorted(
+            str(p) for p in Path(folder).iterdir()
+            if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+        )
+        if not found:
+            QMessageBox.information(self, "No Videos", f"No supported video files found in {folder}.")
+            return
+        self._add_to_queue(found)
+
+    def _clear_queue(self) -> None:
+        self.batch_queue.clear()
+        self._update_queue_bar()
+
+    def _update_queue_bar(self) -> None:
+        n = len(self.batch_queue)
+        self.queue_bar.setVisible(n > 0)
+        if n > 0:
+            names = ", ".join(Path(p).name for p in self.batch_queue[:4])
+            more = f" (+{n - 4} more)" if n > 4 else ""
+            self.queue_lbl.setText(f"Batch Queue ({n} video{'s' if n != 1 else ''}): {names}{more}")
 
     # ----------------------------------------------------------------- Actions
     def _set_source_video(self, path: str) -> None:
         self.video_edit.setText(path)
         self.source_video = path
-        if not self.out_edit.text().strip():
-            p = Path(path)
-            self.out_edit.setText(str(p.parent / f"{p.stem}_FaceClips"))
-        self.status_label.setText(f"Loaded: {Path(path).name}")
+        self.settings.last_video_dir = str(Path(path).parent)
+        p = Path(path)
+        self.out_edit.setText(str(p.parent / f"{p.stem}_FaceClips"))
+        self.status_label.setText(f"Loaded: {p.name}")
 
     def _browse_video(self) -> None:
         exts = " ".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
+        start_dir = self.settings.last_video_dir or ""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Source Video", "", f"Video Files ({exts});;All Files (*.*)"
+            self, "Select Source Video", start_dir, f"Video Files ({exts});;All Files (*.*)"
         )
         if path:
             self._set_source_video(path)
 
     def _browse_output(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Select Output Folder")
+        folder = QFileDialog.getExistingDirectory(self, "Select Output Folder", self.out_edit.text())
         if folder:
             self.out_edit.setText(folder)
+            self.settings.last_output_dir = folder
 
     def _open_existing_project(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Open Folder Containing manifest.json")
@@ -614,38 +893,41 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Opened project: {len(self.clips)} clips loaded.")
 
     def _start_pipeline(self) -> None:
-        video = self.video_edit.text().strip()
-        out_dir = self.out_edit.text().strip()
-        if not video or not os.path.isfile(video):
-            QMessageBox.warning(self, "Missing Video", "Please select a valid video file first.")
-            return
-        if not out_dir:
-            p = Path(video)
-            out_dir = str(p.parent / f"{p.stem}_FaceClips")
+        jobs: list[tuple[str, str]] = []
+        base_out = self.out_edit.text().strip()
+
+        if self.batch_queue:
+            for vp in self.batch_queue:
+                p = Path(vp)
+                out = str(Path(base_out) / f"{p.stem}_FaceClips") if (base_out and len(self.batch_queue) > 1) else (
+                    str(p.parent / f"{p.stem}_FaceClips")
+                )
+                jobs.append((vp, out))
+        else:
+            video = self.video_edit.text().strip()
+            if not video or not os.path.isfile(video):
+                QMessageBox.warning(self, "Missing Video", "Please select a valid video file first.")
+                return
+            out_dir = base_out or str(Path(video).parent / f"{Path(video).stem}_FaceClips")
             self.out_edit.setText(out_dir)
+            jobs.append((video, out_dir))
 
         self.player.stop()
         self.player.setSource(QUrl())
 
-        cfg = AnalysisConfig(
-            clip_duration=float(self.dur_spin.value()),
-            sample_fps=float(self.fps_spin.value()),
-            min_face_coverage=float(self.cov_spin.value()) / 100.0,
-            export_mode=str(self.mode_combo.currentData()),
-            workers=max(2, min(6, (os.cpu_count() or 4) // 2)),
-        )
-        self.source_video = video
-        self.output_dir = out_dir
+        cfg = self._build_analysis_config()
+        save_settings(self._collect_settings())
 
         self.run_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.progress_bar.setValue(0)
         self._run_start_time = time.monotonic()
         self._elapsed_timer.start()
-        self.status_label.setText("Starting analysis...")
+        self.status_label.setText(f"Starting analysis ({len(jobs)} video{'s' if len(jobs) != 1 else ''})...")
 
-        self.worker = PipelineWorker(video, out_dir, cfg)
+        self.worker = PipelineWorker(jobs, cfg)
         self.worker.progress.connect(self._on_progress)
+        self.worker.video_done.connect(self._on_single_video_done)
         self.worker.finished_ok.connect(self._on_finished)
         self.worker.failed.connect(self._on_failed)
         self.worker.start()
@@ -667,6 +949,12 @@ class MainWindow(QMainWindow):
         elapsed = time.monotonic() - self._run_start_time
         self.status_label.setText(f"{msg}  [{elapsed:.1f}s]")
 
+    def _on_single_video_done(self, clips: list[ClipInfo], out_dir: str, src_video: str) -> None:
+        self.source_video = src_video
+        self.output_dir = out_dir
+        self.clips = clips
+        self._refresh_sidebar_counts()
+
     def _on_finished(self, clips: list[ClipInfo], out_dir: str) -> None:
         self._elapsed_timer.stop()
         elapsed = time.monotonic() - self._run_start_time
@@ -675,8 +963,9 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(100)
         self.clips = clips
         self.output_dir = out_dir
+        self.batch_queue.clear()
+        self._update_queue_bar()
         self._refresh_sidebar_counts()
-        # Jump directly to Front Facing (Perfect) if available, otherwise All Clear
         if any(c.category == Category.FRONT_PERFECT for c in clips):
             self.current_filter = Category.FRONT_PERFECT.value
         else:
@@ -732,7 +1021,7 @@ class MainWindow(QMainWindow):
         restore_row = 0 if items else -1
         for row, clip in enumerate(items):
             li = QListWidgetItem(self.clip_list)
-            li.setSizeHint(QSize(0, 78))
+            li.setSizeHint(QSize(0, 82))
             li.setData(Qt.ItemDataRole.UserRole, clip)
             self.clip_list.addItem(li)
             self.clip_list.setItemWidget(li, ClipCardWidget(clip))
@@ -740,10 +1029,12 @@ class MainWindow(QMainWindow):
                 restore_row = row
         if restore_row >= 0:
             self.clip_list.setCurrentRow(restore_row)
+            self.preview_stack.setCurrentIndex(1)
         else:
             self.current_clip = None
             self.player.stop()
             self.player.setSource(QUrl())
+            self.preview_stack.setCurrentIndex(0)
             self.stats_title.setText("No clips in this category")
             self.stats_detail.setText("Choose another category on the left or analyze a video.")
             self._set_clip_actions_enabled(False)
@@ -767,11 +1058,13 @@ class MainWindow(QMainWindow):
         self._set_clip_actions_enabled(True)
         self._update_clip_stats(clip)
         if clip.output_path and os.path.isfile(clip.output_path):
+            self.preview_stack.setCurrentIndex(1)
             self.player.setSource(QUrl.fromLocalFile(clip.output_path))
             self.player.play()
         else:
             self.player.stop()
             self.player.setSource(QUrl())
+            self.preview_stack.setCurrentIndex(0)
 
     def _update_clip_stats(self, clip: ClipInfo) -> None:
         obs_str = ", ".join(clip.obstruction_reasons) if clip.obstruction_reasons else "None (Clear)"
@@ -795,18 +1088,31 @@ class MainWindow(QMainWindow):
         self.fav_btn.style().polish(self.fav_btn)
 
     def _set_clip_actions_enabled(self, enabled: bool) -> None:
-        for w in (self.fav_btn, self.explorer_btn, self.copy_btn, self.export_btn, self.blur_btn, self.del_btn):
+        for w in (
+            self.fav_btn, self.explorer_btn, self.copy_btn,
+            self.export_btn, self.blur_btn, self.scale_send_btn, self.del_btn,
+        ):
             w.setEnabled(enabled)
 
     def _send_to_face_blur(self) -> None:
         if not self.current_clip or not self.current_clip.output_path:
             return
         if not os.path.isfile(self.current_clip.output_path):
-            QMessageBox.warning(self, "Clip Missing", "The selected clip file no longer exists on disk.")
+            QMessageBox.warning(self, "Clip Missing", "The selected clip file no longer exists.")
             return
         self.player.pause()
         self.postprocess_tab.load_clip(self.current_clip.output_path)
-        self.tabs.setCurrentWidget(self.postprocess_tab)
+        self._switch_page(1)
+
+    def _send_to_scaler(self) -> None:
+        if not self.current_clip or not self.current_clip.output_path:
+            return
+        if not os.path.isfile(self.current_clip.output_path):
+            QMessageBox.warning(self, "Clip Missing", "The selected clip file no longer exists.")
+            return
+        self.player.pause()
+        self.scaler_tab.load_video(self.current_clip.output_path)
+        self._switch_page(2)
 
     # ------------------------------------------------------------ Player Controls
     def _toggle_play(self) -> None:
@@ -832,17 +1138,11 @@ class MainWindow(QMainWindow):
     def _on_playback_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
         self.play_btn.setText("Pause" if state == QMediaPlayer.PlaybackState.PlayingState else "Play")
 
-    # --------------------------------------------------------------- QoL Actions
+    # --------------------------------------------------------------- QoL & Bulk
     def _persist_manifest(self) -> None:
         if not self.output_dir:
             return
-        cfg = AnalysisConfig(
-            clip_duration=float(self.dur_spin.value()),
-            sample_fps=float(self.fps_spin.value()),
-            min_face_coverage=float(self.cov_spin.value()) / 100.0,
-            export_mode=str(self.mode_combo.currentData()),
-        )
-        save_manifest(self.output_dir, self.source_video, cfg, self.clips)
+        save_manifest(self.output_dir, self.source_video, self._build_analysis_config(), self.clips)
 
     def _toggle_favorite(self) -> None:
         if not self.current_clip:
@@ -852,6 +1152,77 @@ class MainWindow(QMainWindow):
         self._refresh_sidebar_counts()
         self._update_clip_stats(self.current_clip)
         self._populate_clip_list()
+
+    def _bulk_toggle_favorite(self) -> None:
+        selected_items = self.clip_list.selectedItems()
+        if not selected_items:
+            return
+        clips = [it.data(Qt.ItemDataRole.UserRole) for it in selected_items]
+        target = not all(c.favorite for c in clips)
+        for c in clips:
+            c.favorite = target
+        self._persist_manifest()
+        self._refresh_sidebar_counts()
+        self._populate_clip_list()
+        self.status_label.setText(
+            f"{'Starred' if target else 'Unstarred'} {len(clips)} clip(s)."
+        )
+
+    def _export_all_favorites(self) -> None:
+        favs = [c for c in self.clips if c.favorite and c.output_path and os.path.isfile(c.output_path)]
+        if not favs:
+            QMessageBox.information(self, "No Favorites", "Star some clips first (press F) to batch-export them.")
+            return
+        dest_dir = QFileDialog.getExistingDirectory(self, f"Export {len(favs)} Favorite Clip(s) To Folder")
+        if not dest_dir:
+            return
+        copied = 0
+        for c in favs:
+            dst = Path(dest_dir) / c.filename
+            shutil.copy2(c.output_path, dst)
+            copied += 1
+        self.status_label.setText(f"Exported {copied} favorite clip(s) to {dest_dir}")
+
+    def _bulk_delete_selected(self) -> None:
+        selected_items = self.clip_list.selectedItems()
+        if not selected_items:
+            if self.current_clip:
+                self._delete_current_clip()
+            return
+        if len(selected_items) == 1:
+            self.current_clip = selected_items[0].data(Qt.ItemDataRole.UserRole)
+            self._delete_current_clip()
+            return
+
+        clips = [it.data(Qt.ItemDataRole.UserRole) for it in selected_items]
+        reply = QMessageBox.question(
+            self,
+            "Delete Selected Clips",
+            f"Permanently delete {len(clips)} selected clips from disk?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self.player.stop()
+        self.player.setSource(QUrl())
+        del_ids = set()
+        for clip in clips:
+            try:
+                if clip.output_path and os.path.isfile(clip.output_path):
+                    os.remove(clip.output_path)
+                if clip.thumb_path and os.path.isfile(clip.thumb_path):
+                    os.remove(clip.thumb_path)
+                del_ids.add(clip.clip_id)
+            except OSError:
+                pass
+        self.clips = [c for c in self.clips if c.clip_id not in del_ids]
+        self.current_clip = None
+        self._persist_manifest()
+        self._refresh_sidebar_counts()
+        self._populate_clip_list()
+        self.status_label.setText(f"Deleted {len(del_ids)} clip(s).")
 
     def _show_in_explorer(self) -> None:
         if not self.current_clip or not self.current_clip.output_path:
@@ -930,9 +1301,14 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Deleted {clip.filename}")
 
     def closeEvent(self, event) -> None:
+        try:
+            save_settings(self._collect_settings())
+        except Exception:
+            pass
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
             self.worker.wait(2000)
         self.postprocess_tab.shutdown()
+        self.scaler_tab.shutdown()
         self.player.stop()
         super().closeEvent(event)

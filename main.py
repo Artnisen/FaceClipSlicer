@@ -1,4 +1,4 @@
-"""Entrypoint for FaceClip Slicer."""
+"""Entrypoint for FaceClip Slicer Studio."""
 
 from __future__ import annotations
 
@@ -73,7 +73,7 @@ def _run_self_test(out_file: str | None = None) -> int:
         app = QApplication.instance() or QApplication(sys.argv)
         app.setStyleSheet(DARK_THEME_QSS)
         win = MainWindow()
-        assert win.tabs.count() == 2, f"Expected 2 tabs, got {win.tabs.count()}"
+        assert win.nav_stack.count() == 3, f"Expected 3 pages, got {win.nav_stack.count()}"
         win.close()
 
         _write(f"SELF_TEST_OK\nmodels={face_model.parent}\nffmpeg={ffmpeg}\n")
@@ -96,7 +96,7 @@ def main() -> int:
     from ui.theme import DARK_THEME_QSS
 
     app = QApplication(sys.argv)
-    app.setApplicationName("FaceClip Slicer")
+    app.setApplicationName("FaceClip Slicer Studio")
     app.setStyleSheet(DARK_THEME_QSS)
     win = MainWindow()
     win.show()

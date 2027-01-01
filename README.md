@@ -1,21 +1,33 @@
-# FaceClip Slicer
+# FaceClip Slicer Studio
 
-A fast desktop video tool built with Python, PySide6, MediaPipe, OpenCV, and FFmpeg that:
+A fast desktop video tool built with Python, PySide6, MediaPipe, OpenCV, and FFmpeg — licensed under the **MIT License**.
 
-1. **Slices & Ranks Face Clips (`1. Clip Slicer`)** — splits any video into user-defined clip durations, drops segments with no detected face, detects obstructions (hand overlap, edge cutoff, facial occlusion, blur), and organizes/ranks clips into 5 folders:
-   - `01_Front_Perfect`
-   - `02_Front_Slight_Angle`
-   - `03_Side_View`
-   - `04_Obstructed_Front`
-   - `05_Obstructed_Other_Views`
-2. **Multi-Face Tracking & Selective Blur (`2. Post-Processing (Face Blur)`)** — click one or more detected faces on any reference frame (**Red = Blur**, **Green = Keep**) to automatically track (forward and backward) and blur only the selected face(s) while preserving original audio.
-   - Blur styles: Gaussian Blur, Pixelate (Mosaic), and Solid Oval Mask
-   - Adjustable strength, padding, and edge feathering
-   - Hardware-accelerated `h264_nvenc` encoding with automatic `libx264` fallback
+## Workspaces
+
+1. **Clip Slicer**
+   - Multi-core chunked video analysis with smart **scene-cut alignment** (avoids slicing across hard shot cuts).
+   - 3D head-pose estimation & obstruction detection (hand overlap, edge cutoff, facial occlusion, blur), auto-organized into 5 folders:
+     - `01_Front_Perfect`
+     - `02_Front_Slight_Angle`
+     - `03_Side_View`
+     - `04_Obstructed_Front`
+     - `05_Obstructed_Other_Views`
+   - **Face-centered aspect ratio crop** export (`Original`, `9:16`, `1:1`, `16:9`, `4:5`).
+   - **Batch video queue** (queue multiple files or an entire folder).
+   - **Multi-clip bulk actions** (multi-select Favorite/Delete + **Export All Favorites**).
+   - **Settings persistence** and **Advanced Thresholds** dialog.
+2. **Face Blur (Post-Processing)**
+   - Click detected faces (**Red = Blur**, **Green = Keep**) or **drag to draw manual blur boxes** (right-click to remove).
+   - **Live blur preview** directly on the frame before exporting.
+   - **Keyframe-interpolated tracking** (forward & backward) with **Gaussian Blur**, **Pixelate**, and **Solid Oval Mask** styles; preserves original audio.
+3. **NVIDIA Scaler (CUDA / NVENC)**
+   - Hardware-accelerated upscaling and downscaling using FFmpeg `scale_cuda` (Lanczos) + `h264_nvenc` / `hevc_nvenc`.
+   - Supports presets (`4K 2160p`, `1440p`, `1080p`, `720p`, `512p`, `480p`), custom `W×H`, multiple aspect ratios (`Original`, `16:9`, `9:16`, `1:1`, `4:5`, `4:3`, `21:9`), and fit modes (`Crop`, `Letterbox`, `Stretch`).
+   - **Automatically disabled on AMD / non-NVIDIA GPUs.**
 
 ## Download Standalone Executable (Windows)
 
-Grab `FaceClipSlicer.exe` from the [Releases](../../releases) page. It is a single standalone file with MediaPipe models and FFmpeg embedded — no Python or external files required.
+Grab `FaceClipSlicer.exe` from the [Releases](../../releases) page. It embeds MediaPipe models and FFmpeg — no Python or external files required.
 
 ## Run From Source
 
@@ -24,18 +36,18 @@ pip install -r requirements.txt
 python main.py
 ```
 
-MediaPipe `face_landmarker.task` and `hand_landmarker.task` models are automatically downloaded into `models/` on first run.
-
 ## Build Standalone `.exe`
 
 ```powershell
 python build_exe.py
 ```
 
-The trimmed single-file executable is written to `dist/FaceClipSlicer.exe`.
-
 ## Run Tests
 
 ```powershell
 python tests/test_pipeline.py
 ```
+
+## License
+
+[MIT License](LICENSE) © 2027 Artnisen
