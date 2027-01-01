@@ -1,0 +1,574 @@
+"""Multi-face detection, tracking, and selective feathered blurring with audio preservation."""
+
+from __future__ import annotations
+
+import math
+import os
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+
+from core.analyzer import ensure_models
+from core.resources import get_ffmpeg_path
+
+ProgressCallback = Callable[[float, str], None]
+BBox = tuple[float, float, float, float]  # normalized (x1, y1, x2, y2)
+
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+_NVENC_CACHE: dict[str, bool] = {}
+
+
+@dataclass
+class DetectedFace:
+    face_id: int
+    bbox: BBox
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return ((self.bbox[0] + self.bbox[2]) * 0.5, (self.bbox[1] + self.bbox[3]) * 0.5)
+
+
+@dataclass
+class BlurConfig:
+    blur_style: str = "gaussian"  # "gaussian" | "pixelate" | "solid"
+    strength: int = 45            # 5..100
+    padding: float = 0.20         # 0.0..0.6
+    feather: int = 15             # 0..45
+    max_detect_width: int = 720
+    max_missing_frames: int = 12
+    track_backward: bool = True
+
+
+def _bbox_center(b: BBox) -> tuple[float, float]:
+    return ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5)
+
+
+def _bbox_size(b: BBox) -> tuple[float, float]:
+    return (max(0.0, b[2] - b[0]), max(0.0, b[3] - b[1]))
+
+
+def _bbox_iou(a: BBox, b: BBox) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    aw, ah = _bbox_size(a)
+    bw, bh = _bbox_size(b)
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _clamp_bbox(b: BBox) -> BBox:
+    x1, y1, x2, y2 = b
+    w = max(0.001, min(1.0, x2 - x1))
+    h = max(0.001, min(1.0, y2 - y1))
+    cx = max(0.0, min(1.0, (x1 + x2) * 0.5))
+    cy = max(0.0, min(1.0, (y1 + y2) * 0.5))
+    nx1 = max(0.0, min(1.0 - 0.001, cx - w * 0.5))
+    ny1 = max(0.0, min(1.0 - 0.001, cy - h * 0.5))
+    nx2 = max(nx1 + 0.001, min(1.0, nx1 + w))
+    ny2 = max(ny1 + 0.001, min(1.0, ny1 + h))
+    return (nx1, ny1, nx2, ny2)
+
+
+class FaceTrack:
+    """Single tracked face bounding box with smoothed velocity and brief occlusion persistence."""
+
+    def __init__(self, bbox: BBox) -> None:
+        self.bbox: BBox = _clamp_bbox(bbox)
+        self.velocity: tuple[float, float] = (0.0, 0.0)
+        self.missing_count: int = 0
+        self.active: bool = True
+
+    def predict(self) -> BBox:
+        dx = self.velocity[0] * 0.85
+        dy = self.velocity[1] * 0.85
+        return _clamp_bbox((self.bbox[0] + dx, self.bbox[1] + dy, self.bbox[2] + dx, self.bbox[3] + dy))
+
+    def update(self, new_bbox: BBox) -> None:
+        nb = _clamp_bbox(new_bbox)
+        old_cx, old_cy = _bbox_center(self.bbox)
+        new_cx, new_cy = _bbox_center(nb)
+        # If recovering from missing frames, dampen velocity jump
+        step = max(1, self.missing_count + 1)
+        inst_vx = (new_cx - old_cx) / float(step)
+        inst_vy = (new_cy - old_cy) / float(step)
+        self.velocity = (
+            0.6 * self.velocity[0] + 0.4 * inst_vx,
+            0.6 * self.velocity[1] + 0.4 * inst_vy,
+        )
+        self.bbox = nb
+        self.missing_count = 0
+        self.active = True
+
+    def mark_missing(self, max_missing: int) -> None:
+        self.missing_count += 1
+        if self.missing_count <= max_missing:
+            self.bbox = self.predict()
+            self.velocity = (self.velocity[0] * 0.7, self.velocity[1] * 0.7)
+        else:
+            self.active = False
+
+
+def match_tracks_to_detections(
+    tracks: list[FaceTrack],
+    detections: list[BBox],
+) -> dict[int, int]:
+    """Greedy lowest-cost 1-to-1 matching from active track indices to detection indices."""
+    pairs: list[tuple[float, int, int]] = []
+    for t_idx, track in enumerate(tracks):
+        if not track.active:
+            continue
+        pred = track.predict()
+        px, py = _bbox_center(pred)
+        pw, ph = _bbox_size(pred)
+        diag = math.hypot(pw, ph)
+        max_dist = max(0.28, 2.2 * diag)
+
+        for d_idx, det in enumerate(detections):
+            iou = _bbox_iou(pred, det)
+            dx, dy = _bbox_center(det)
+            dw, dh = _bbox_size(det)
+            center_dist = math.hypot(px - dx, py - dy)
+            if iou == 0.0 and center_dist > max_dist:
+                continue
+            size_diff = abs(pw - dw) + abs(ph - dh)
+            cost = (1.0 - iou) + 1.2 * center_dist + 0.35 * size_diff
+            pairs.append((cost, t_idx, d_idx))
+
+    pairs.sort(key=lambda item: item[0])
+    matched: dict[int, int] = {}
+    used_tracks: set[int] = set()
+    used_dets: set[int] = set()
+    for _, t_idx, d_idx in pairs:
+        if t_idx in used_tracks or d_idx in used_dets:
+            continue
+        matched[t_idx] = d_idx
+        used_tracks.add(t_idx)
+        used_dets.add(d_idx)
+    return matched
+
+
+def _step_tracks(tracks: list[FaceTrack], detections: list[BBox], max_missing: int) -> list[BBox]:
+    matched = match_tracks_to_detections(tracks, detections)
+    for t_idx, track in enumerate(tracks):
+        if not track.active:
+            continue
+        if t_idx in matched:
+            track.update(detections[matched[t_idx]])
+        else:
+            track.mark_missing(max_missing)
+    return [t.bbox for t in tracks if t.active]
+
+
+def _landmark_bbox(landmarks: list) -> BBox:
+    xs = [lm.x for lm in landmarks]
+    ys = [lm.y for lm in landmarks]
+    return _clamp_bbox((float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))))
+
+
+def _detect_bboxes_in_bgr(
+    face_landmarker,
+    bgr_frame: np.ndarray,
+    max_detect_width: int = 720,
+) -> list[BBox]:
+    import mediapipe as mp
+
+    h, w = bgr_frame.shape[:2]
+    if w > max_detect_width:
+        scale = max_detect_width / float(w)
+        small = cv2.resize(
+            bgr_frame,
+            (max_detect_width, max(2, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = bgr_frame
+
+    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+    mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    res = face_landmarker.detect(mp_img)
+    if not res.face_landmarks:
+        return []
+    return [_landmark_bbox(lms) for lms in res.face_landmarks]
+
+
+def detect_faces_in_frame(
+    video_path: str | Path,
+    frame_idx: int = 0,
+    max_faces: int = 8,
+    max_detect_width: int = 720,
+) -> tuple[np.ndarray, list[DetectedFace], int, float]:
+    """Read a single frame and detect all visible faces sorted left-to-right."""
+    from mediapipe.tasks.python import BaseOptions, vision
+
+    face_model, _ = ensure_models()
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video: {video_path}")
+
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if fps <= 0.1 or math.isnan(fps):
+            fps = 24.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        safe_idx = max(0, int(frame_idx))
+        if total_frames > 0:
+            safe_idx = min(total_frames - 1, safe_idx)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, safe_idx)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            # Fallback to frame 0 if seek overshot EOF
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise RuntimeError(f"Could not decode frame {safe_idx} from {video_path}")
+    finally:
+        cap.release()
+
+    opts = vision.FaceLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(face_model)),
+        running_mode=vision.RunningMode.IMAGE,
+        num_faces=max_faces,
+        min_face_detection_confidence=0.40,
+        min_face_presence_confidence=0.40,
+        output_facial_transformation_matrixes=False,
+    )
+    with vision.FaceLandmarker.create_from_options(opts) as detector:
+        bboxes = _detect_bboxes_in_bgr(detector, frame, max_detect_width=max_detect_width)
+
+    # Sort left-to-right so Face #1, #2, ... match visual order
+    bboxes.sort(key=lambda b: _bbox_center(b)[0])
+    faces = [DetectedFace(face_id=i + 1, bbox=b) for i, b in enumerate(bboxes)]
+    return frame, faces, max(1, total_frames), fps
+
+
+def apply_face_blur(
+    frame: np.ndarray,
+    bboxes: list[BBox],
+    config: BlurConfig,
+) -> np.ndarray:
+    """Apply smooth feathered blur/pixelate/solid oval to selected normalized bboxes."""
+    if not bboxes:
+        return frame
+
+    out = frame.copy()
+    fh, fw = out.shape[:2]
+    strength = max(5, min(100, int(config.strength)))
+    pad = max(0.0, min(0.8, float(config.padding)))
+    feather = max(0, min(60, int(config.feather)))
+    style = config.blur_style.lower()
+
+    for b in bboxes:
+        bx1, by1, bx2, by2 = b
+        bw = bx2 - bx1
+        bh = by2 - by1
+        px = bw * pad
+        py = bh * pad
+        x1 = max(0, int(math.floor((bx1 - px) * fw)))
+        y1 = max(0, int(math.floor((by1 - py) * fh)))
+        x2 = min(fw, int(math.ceil((bx2 + px) * fw)))
+        y2 = min(fh, int(math.ceil((by2 + py) * fh)))
+        rw = x2 - x1
+        rh = y2 - y1
+        if rw < 4 or rh < 4:
+            continue
+
+        roi = out[y1:y2, x1:x2]
+
+        if style == "pixelate":
+            blocks = max(3, int(round(20 - strength * 0.16)))
+            small_w = max(2, min(rw, blocks if rw <= rh else int(round(blocks * (rw / float(rh))))))
+            small_h = max(2, min(rh, blocks if rh <= rw else int(round(blocks * (rh / float(rw))))))
+            tiny = cv2.resize(roi, (small_w, small_h), interpolation=cv2.INTER_AREA)
+            effect = cv2.resize(tiny, (rw, rh), interpolation=cv2.INTER_NEAREST)
+        elif style == "solid":
+            effect = np.full_like(roi, (18, 20, 26))
+        else:
+            # Fast high-strength Gaussian blur via downscale -> blur -> upscale
+            factor = max(2, int(2 + strength / 14))
+            sw = max(4, rw // factor)
+            sh = max(4, rh // factor)
+            small = cv2.resize(roi, (sw, sh), interpolation=cv2.INTER_AREA)
+            k = max(3, int(round(3 + strength / 5.0)))
+            if k % 2 == 0:
+                k += 1
+            blurred_small = cv2.GaussianBlur(small, (k, k), 0)
+            effect = cv2.resize(blurred_small, (rw, rh), interpolation=cv2.INTER_LINEAR)
+
+        # Build elliptical feathered mask strictly inside the expanded ROI
+        mask = np.zeros((rh, rw), dtype=np.float32)
+        cx, cy = rw // 2, rh // 2
+        if feather > 0:
+            fk = max(3, min(min(rw, rh) // 2 * 2 - 1, feather * 2 + 1))
+            if fk < 3:
+                fk = 3
+            if fk % 2 == 0:
+                fk += 1
+            ax = max(1, int(rw * 0.48))
+            ay = max(1, int(rh * 0.48))
+            cv2.ellipse(mask, (cx, cy), (ax, ay), 0, 0, 360, 1.0, -1)
+            mask = cv2.GaussianBlur(mask, (fk, fk), 0)
+            # Zero out outer border cleanly so edges never leak hard seams
+            mask[0, :] = 0.0
+            mask[-1, :] = 0.0
+            mask[:, 0] = 0.0
+            mask[:, -1] = 0.0
+        else:
+            cv2.ellipse(mask, (cx, cy), (max(1, rw // 2), max(1, rh // 2)), 0, 0, 360, 1.0, -1)
+
+        m3 = mask[:, :, np.newaxis]
+        blended = roi.astype(np.float32) * (1.0 - m3) + effect.astype(np.float32) * m3
+        out[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
+
+    return out
+
+
+def _has_nvenc(ffmpeg: str) -> bool:
+    if ffmpeg in _NVENC_CACHE:
+        return _NVENC_CACHE[ffmpeg]
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel", "error",
+        "-f", "lavfi",
+        "-i", "color=black:s=256x256:d=0.1",
+        "-c:v", "h264_nvenc",
+        "-f", "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        ok = res.returncode == 0
+    except Exception:
+        ok = False
+    _NVENC_CACHE[ffmpeg] = ok
+    return ok
+
+
+class FaceBlurProcessor:
+    """Tracks selected face(s) across a video clip and writes a blurred MP4 preserving audio."""
+
+    def __init__(self, ffmpeg_path: str | None = None) -> None:
+        self.ffmpeg = ffmpeg_path or get_ffmpeg_path()
+
+    def process_clip(
+        self,
+        video_path: str | Path,
+        output_path: str | Path,
+        ref_frame_idx: int,
+        selected_bboxes: list[BBox],
+        config: BlurConfig,
+        progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Path:
+        from mediapipe.tasks.python import BaseOptions, vision
+
+        if not selected_bboxes:
+            raise ValueError("Select at least one face to blur.")
+
+        src = Path(video_path).resolve()
+        dst = Path(output_path).resolve()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = dst.with_name(f"{dst.stem}.blur_tmp.mp4")
+
+        face_model, _ = ensure_models(progress_cb)
+        opts = vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(face_model)),
+            running_mode=vision.RunningMode.IMAGE,
+            num_faces=8,
+            min_face_detection_confidence=0.35,
+            min_face_presence_confidence=0.35,
+            output_facial_transformation_matrixes=False,
+        )
+
+        # Read metadata
+        cap_meta = cv2.VideoCapture(str(src))
+        if not cap_meta.isOpened():
+            raise RuntimeError(f"Could not open video: {src}")
+        try:
+            width = int(cap_meta.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap_meta.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            fps = float(cap_meta.get(cv2.CAP_PROP_FPS) or 0.0)
+            if fps <= 0.1 or math.isnan(fps):
+                fps = 24.0
+            total_frames = int(cap_meta.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        finally:
+            cap_meta.release()
+
+        # Ensure even dimensions for yuv420p compatibility
+        enc_w = width - (width % 2)
+        enc_h = height - (height % 2)
+        if enc_w < 2 or enc_h < 2:
+            raise RuntimeError(f"Invalid video dimensions: {width}x{height}")
+
+        safe_ref = max(0, int(ref_frame_idx))
+        if total_frames > 0:
+            safe_ref = min(total_frames - 1, safe_ref)
+
+        backward_boxes: dict[int, list[BBox]] = {}
+        proc: subprocess.Popen | None = None
+        cap: cv2.VideoCapture | None = None
+        succeeded = False
+
+        try:
+            with vision.FaceLandmarker.create_from_options(opts) as detector:
+                # Pass 1 (optional): pre-scan frames 0..ref-1 and track backward
+                if config.track_backward and safe_ref > 0:
+                    if progress_cb:
+                        progress_cb(2.0, f"Scanning frames 0–{safe_ref} for backward tracking...")
+                    cap_pre = cv2.VideoCapture(str(src))
+                    dets_before: list[list[BBox]] = []
+                    try:
+                        for i in range(safe_ref):
+                            if cancel_event and cancel_event.is_set():
+                                raise RuntimeError("Cancelled by user.")
+                            ok, frame = cap_pre.read()
+                            if not ok or frame is None:
+                                break
+                            dets_before.append(
+                                _detect_bboxes_in_bgr(detector, frame, config.max_detect_width)
+                            )
+                            if progress_cb and (i % 5 == 0 or i == safe_ref - 1):
+                                pct = 2.0 + 18.0 * ((i + 1) / float(safe_ref))
+                                progress_cb(pct, f"Backward scan frame {i + 1} / {safe_ref}...")
+                    finally:
+                        cap_pre.release()
+
+                    b_tracks = [FaceTrack(b) for b in selected_bboxes]
+                    for i in range(len(dets_before) - 1, -1, -1):
+                        backward_boxes[i] = _step_tracks(b_tracks, dets_before[i], config.max_missing_frames)
+
+                # Choose hardware encoder if available
+                use_nvenc = _has_nvenc(self.ffmpeg)
+                codec_args = (
+                    ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20"]
+                    if use_nvenc
+                    else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+                )
+
+                cmd = [
+                    self.ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-f", "rawvideo",
+                    "-pix_fmt", "bgr24",
+                    "-s", f"{enc_w}x{enc_h}",
+                    "-r", f"{fps:.6f}",
+                    "-i", "pipe:0",
+                    "-i", str(src),
+                    "-map", "0:v:0",
+                    "-map", "1:a?",
+                    *codec_args,
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "copy",
+                    "-movflags", "+faststart",
+                    str(tmp_out),
+                ]
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+
+                cap = cv2.VideoCapture(str(src))
+                if not cap.isOpened():
+                    raise RuntimeError(f"Could not reopen video: {src}")
+
+                f_tracks: list[FaceTrack] = []
+                base_pct = 20.0 if (config.track_backward and safe_ref > 0) else 2.0
+                span_pct = 96.0 - base_pct
+                frame_idx = 0
+
+                while True:
+                    if cancel_event and cancel_event.is_set():
+                        raise RuntimeError("Cancelled by user.")
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        break
+
+                    if frame.shape[1] != enc_w or frame.shape[0] != enc_h:
+                        frame = frame[:enc_h, :enc_w]
+
+                    if frame_idx < safe_ref:
+                        active_boxes = backward_boxes.get(frame_idx, [])
+                    elif frame_idx == safe_ref:
+                        f_tracks = [FaceTrack(b) for b in selected_bboxes]
+                        active_boxes = [t.bbox for t in f_tracks]
+                    else:
+                        dets = _detect_bboxes_in_bgr(detector, frame, config.max_detect_width)
+                        active_boxes = _step_tracks(f_tracks, dets, config.max_missing_frames)
+
+                    processed = apply_face_blur(frame, active_boxes, config)
+                    assert proc.stdin is not None
+                    try:
+                        proc.stdin.write(processed.tobytes())
+                    except BrokenPipeError as exc:
+                        err_txt = (proc.stderr.read() if proc.stderr else b"").decode(errors="replace")
+                        raise RuntimeError(f"FFmpeg pipe closed unexpectedly: {err_txt}") from exc
+
+                    frame_idx += 1
+                    if progress_cb and (frame_idx % 4 == 0 or frame_idx == total_frames):
+                        denom = max(1, total_frames if total_frames > 0 else frame_idx)
+                        pct = base_pct + span_pct * min(1.0, frame_idx / float(denom))
+                        enc_label = "NVENC" if use_nvenc else "x264"
+                        progress_cb(
+                            pct,
+                            f"Tracking & blurring ({enc_label}) frame {frame_idx} / {denom}...",
+                        )
+
+                if proc.stdin:
+                    proc.stdin.close()
+                stderr_out = (proc.stderr.read() if proc.stderr else b"").decode(errors="replace").strip()
+                rc = proc.wait(timeout=60)
+                if rc != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+                    raise RuntimeError(f"FFmpeg encoding failed (code {rc}): {stderr_out}")
+
+            if cap is not None:
+                cap.release()
+                cap = None
+
+            os.replace(tmp_out, dst)
+            succeeded = True
+            if progress_cb:
+                progress_cb(100.0, f"Done! Saved blurred clip to {dst.name}")
+            return dst
+        finally:
+            if cap is not None:
+                cap.release()
+            if proc is not None and proc.poll() is None:
+                try:
+                    if proc.stdin and not proc.stdin.closed:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+            if not succeeded and tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass

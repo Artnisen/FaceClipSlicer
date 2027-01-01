@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+build_staging/
+*.exe
+*.spec
+models/*.task
+.thumbs/
